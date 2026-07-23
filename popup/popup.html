@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="popup-card">
+    <div class="header">
+      <h3>Cleanup Gmail</h3>
+      <span id="sessionBadge" class="badge inactive">Checking...</span>
+    </div>
+
+    <!-- MAIN DASHBOARD VIEW -->
+    <div id="mainView" class="view hidden">
+      <!-- Profile-Account Switcher, Edit (⚙) and Buttons -->
+      <div class="account-picker">
+        <div class="account-row">
+          <label for="profileSelect">Active Profile:</label>
+          <div class="account-actions">
+            <button id="deleteProfileBtn" class="small-btn danger" title="Delete Active Profile">-</button>
+            <button id="editProfileBtn" class="small-btn" title="Edit Selected Profile">⚙</button>
+            <button id="addProfileBtn" class="small-btn" title="Setup a New Profile">+</button>
+          </div>
+        </div>
+        
+        <!-- Dropdown (Default) OR Text Input (Edit Mode) -->
+        <select id="profileSelect"></select>
+        <input type="text" id="editProfileNameInput" class="hidden" placeholder="Profile Name">
+      </div>
+
+      <!-- Live Web App URL Editor (Hidden by Default) -->
+      <div id="urlEditorRow" class="url-editor hidden">
+        <label for="activeUrlInput">Web App URL:</label>
+        <div class="url-input-group">
+          <input type="url" id="activeUrlInput" placeholder="https://script.google.com/macros/s/.../exec">
+          <button id="saveUrlBtn" class="small-btn primary">Save</button>
+        </div>
+        <span id="urlSaveStatus" class="tiny-status"></span>
+      </div>
+
+      <!-- Warning Notice for Undetected Accounts -->
+      <div id="unregisteredNotice" class="notification warning hidden">
+        <p id="unregisteredText">This Add-on does not have a profile configured for the Google account you are currently logged into.</p>
+        <a href="#" id="createProfileLink" class="notice-link">+ Create a profile for this account</a>
+      </div>
+
+      <!-- Stat Box -->
+      <div class="stat-box">
+        <span class="stat-label">Total Unread Emails</span>
+        <span id="unreadCount" class="stat-value">--</span>
+      </div>
+
+      <!-- Main Action Button -->
+      <button id="startCleanBtn" class="primary-btn" title="All unread emails in your Gmail account will be marked as read, please note you cannot undo this bulk action.">Mark all emails as read</button>
+
+      <!-- Real Percentage Progress Bar -->
+      <div id="progressContainer" class="hidden">
+        <div class="progress-bar"><div id="progressFill"></div></div>
+        <p id="progressText">0% complete...</p>
+      </div>
+
+      <!-- Success Banner -->
+      <div id="successNotification" class="notification success hidden">
+        <span class="icon">✓</span>
+        <span>All unread emails marked as read!</span>
+      </div>
+    </div>
+
+    <!-- INLINE PROFILE SETUP VIEW -->
+    <div id="setupView" class="view hidden">
+      <div class="setup-header">
+        <h4>Profile Setup</h4>
+        <button id="backToMainBtn" class="text-btn">Cancel</button>
+      </div>
+
+      <a href="#" id="whyLink" class="why-link">Why do I have to do this?</a>
+
+      <!-- Layperson Explanation Box -->
+      <div id="whyBox" class="info-box hidden">
+        <strong>User Privacy and Explanation</strong><br>
+        Since this free extension does not use third-party servers, in order for it to work, you must deploy the provided backend script for each Google account yourself using <a href="https://script.google.com" target="_blank">script.google.com</a>. You may review the backend script <a href="https://github.com/YourUsername/CleanupGmail/blob/main/scripts/backend-script.js" target="_blank" rel="noopener noreferrer">here</a>.<br><br>If you have opted to sync your Firefox account across multiple devices, your profiles are securely stored on Firefox's cloud service, allowing this extension to work anywhere!
+      </div>
+
+      <div class="step-box">
+        <label>1. Copy Backend Script:</label>
+        <button id="copyScriptBtn" class="secondary-btn">Copy Script to Clipboard</button>
+      </div>
+
+      <div class="step-box">
+        <label>2. Deploy on Google Apps Script:</label>
+        <ol class="step-list">
+          <li>Open <a href="https://script.google.com" target="_blank">script.google.com</a> and create a <strong>New Project</strong>.</li>
+          <li>Paste the copied script and click <strong>Save</strong>.</li>
+          <li>Click <strong>Deploy > New deployment</strong> and select type <strong>Web App</strong>.</li>
+          <li>Set Description to: <strong>Cleanup Gmail</strong>.</li>
+          <li>Set Execute as: <strong>Me</strong>.</li>
+          <li>Set Who has access: <strong>Anyone</strong>.</li>
+          <li>Click <strong>Deploy</strong> and follow prompts to <strong>Authorize access</strong> (Review permissions > select your account > click Advanced > Go to project).</li>
+          <li>Copy the generated Web App URL.</li>
+        </ol>
+        <div class="info-box" style="margin-top: 8px; margin-bottom: 0;">
+          <strong>Firefox Users:</strong> If authorization fails or hangs, temporarily turn off <a href="https://support.mozilla.org/en-US/kb/enhanced-tracking-protection-firefox-desktop" target="_blank">Enhanced Tracking Protection</a> (the shield icon in the URL bar), or perform this deployment step in Chrome/Edge.
+        </div>
+      </div>
+
+      <div class="step-box">
+        <label for="newProfileName">3. Account Email or Label:</label>
+        <input type="text" id="newProfileName" placeholder="user@gmail.com">
+
+        <label for="newProfileUrl" style="margin-top: 8px;">4. Web App URL:</label>
+        <input type="url" id="newProfileUrl" placeholder="https://script.google.com/macros/s/.../exec">
+
+        <button id="saveNewProfileBtn" class="primary-btn" style="margin-top: 12px;">Verify & Save Profile</button>
+        <div id="setupStatus" class="status-msg"></div>
+      </div>
+    </div>
+
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

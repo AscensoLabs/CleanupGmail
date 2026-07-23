@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Cleanup Gmail Profiles</title>
+  <link rel="stylesheet" href="options.css">
+</head>
+<body>
+  <div class="container">
+    <h1>Cleanup Gmail Account Profiles</h1>
+    <p class="subtitle">All profiles and Web App URLs are saved locally to this Firefox installation.</p>
+
+    <!-- Script Copy Card -->
+    <div class="step-card">
+      <h2>Step 1: Copy Backend Engine Script</h2>
+      <button id="copyScriptBtn">Copy Script to Clipboard</button>
+    </div>
+
+    <!-- Add New Profile Card -->
+    <div class="step-card">
+      <h2>Step 2: Add Account Web App URL</h2>
+      <div class="form-group">
+        <label for="profileName">Account Label (e.g. "Personal", "Work"):</label>
+        <input type="text" id="profileName" placeholder="Personal Gmail">
+      </div>
+      <div class="form-group">
+        <label for="webAppUrl">Web App URL:</label>
+        <input type="url" id="webAppUrl" placeholder="https://script.google.com/macros/s/.../exec">
+      </div>
+      <button id="addProfileBtn">Verify & Save Profile</button>
+      <div id="statusMessage" class="status"></div>
+    </div>
+
+    <!-- Manage Saved Profiles -->
+    <div class="step-card">
+      <h2>Saved Account Profiles</h2>
+      <div id="profilesList" class="profiles-list">
+        <!-- Dynamically populated -->
+      </div>
+    </div>
+  </div>
+  <script src="options.js"></script>
+</body>
+</html>
