@@ -59,9 +59,15 @@ You're done! You can now clear thousands of unread emails with a single click.
 
 ### Stop an active cleanup
 
-Open the extension popup on the Firefox installation that started the cleanup and click **Stop cleaning**. The button changes to **Stopping…** while the current Google Apps Script request finishes. A request already sent to Google may still mark up to 500 unread threads as read; stopping prevents the extension from sending any further cleanup requests. Already-read threads stay read, and the extension reports how many threads were confirmed processed. Once stopped, you can start a new cleanup if desired.
+Open the extension popup on the Firefox installation that started the cleanup and click **Stop cleaning**. The button shows a countdown of up to five seconds while waiting for the current Google Apps Script response. If Google still has not replied, the extension stops waiting locally, returns to **Stopped locally**, and clearly marks the last batch as unconfirmed. A request already sent to Google may still mark up to 500 unread threads as read; stopping prevents the extension from sending any further cleanup requests. Already-read threads stay read, and the extension reports how many threads were confirmed processed. Once stopped, you can start a new cleanup if desired. If the last batch was unconfirmed, check Gmail first; the server may still be processing it.
 
-Existing Apps Script deployments work with Stop; no new deployment, permissions or server changes are required. If the browser is closed or the last request fails, check Gmail before starting again, since Google may still finish processing that request.
+Existing Apps Script deployments work with Stop and estimated time for the next batch; no redeployment is needed for cancellation. If the browser is closed or the last request fails, check Gmail before starting again, since Google may still finish processing that request.
+
+### Estimated time remaining
+
+The extension measures the time spent cleaning and uses confirmed processed threads and the estimated remaining thread count to calculate time remaining. Older Apps Script deployments report at most 500 unread threads. For those deployments, the extension estimates the next 500 threads until the remaining count drops below 500; it does not invent a full-inbox total.
+
+For an estimated total and estimated overall time, update your Apps Script once: copy the new backend script from the extension or [scripts/backend-script.js](scripts/backend-script.js), paste it into the existing Apps Script project, save, select Deploy > Manage deployments > Edit, choose a new version, and deploy. Keep the existing Web App URL and permissions. The new read-only count action pages through unread threads before the first cleanup batch, with a 15-second/100,000-thread scan limit. If the count is incomplete, unavailable, or too slow, the extension falls back to the next-batch estimate. A changing inbox means progress and time are approximate even with the new script.
 
 ---
 

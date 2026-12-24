@@ -1,110 +1,61 @@
-let isCleaning = false;
-
-// Handle messages from popup without dropping execution thread
-browser.runtime.onMessage.addListener((message) => {
-  if (message.type === "START_CLEANING") {
-    runCleaningProcess(message);
+// Paste this script into your own Google Apps Script project.
+// Keep the existing web app URL by editing the current deployment to a new version.
+function doGet(e) {
+  if (!e || !e.parameter) {
+    var count = getUnreadBatchCount();
+    Logger.log("TEST SUCCESSFUL: Authorized! Found " + count + " unread threads.");
+    return response({ status: "success", message: "Test successful!", unreadCount: count });
   }
-});
 
-async function runCleaningProcess(message) {
-  if (isCleaning) return;
-  isCleaning = true;
-
-  const { webAppUrl, initialCount, profileId, isGmailActive, tabId } = message;
-
-  try {
-    // 1. Fetch live unread count to establish accurate baseline
-    let totalUnread = initialCount;
-    try {
-      const statusRes = await fetch(`${webAppUrl}?action=status`);
-      const statusData = await statusRes.json();
-      if (statusData.status === "success" && typeof statusData.unreadCount === "number") {
-        totalUnread = statusData.unreadCount;
-      }
-    } catch (e) {
-      console.warn("Using passed initial count:", e);
-    }
-
-    if (!totalUnread || totalUnread <= 0) totalUnread = 500; // Baseline fallback
-
-    let totalProcessed = 0;
-    let keepCleaning = true;
-    let refreshInterval = null;
-
-    // Save initial active state to local storage
-    await browser.storage.local.set({
-      cleaningState: {
-        active: true,
-        profileId: profileId,
-        initialCount: totalUnread,
-        remaining: totalUnread,
-        progressPct: 0,
-        finished: false,
-        error: false
-      }
-    });
-
-    // Start Gmail DOM refresh pulse if active on Gmail tab
-    if (isGmailActive && tabId) {
-      refreshInterval = setInterval(() => {
-        browser.tabs.sendMessage(tabId, { type: "REFRESH_GMAIL" }).catch(() => {});
-      }, 2000);
-    }
-
-    // 2. Execution Loop
-    while (keepCleaning) {
-      const res = await fetch(`${webAppUrl}?action=clean`);
-      const data = await res.json();
-
-      if (data.status !== "success") {
-        throw new Error(data.message || "Failed batch execution");
-      }
-
-      const batchProcessed = typeof data.processed === "number" ? data.processed : 0;
-      totalProcessed += batchProcessed;
-
-      // Estimate remaining count
-      const remaining = Math.max(0, totalUnread - totalProcessed);
-      keepCleaning = data.hasMore && remaining > 0 && batchProcessed > 0;
-
-      const progressPct = keepCleaning
-        ? Math.min(99, Math.round((totalProcessed / totalUnread) * 100))
-        : 100;
-
-      // Broadcast progress state to popup
-      await browser.storage.local.set({
-        cleaningState: {
-          active: keepCleaning,
-          profileId: profileId,
-          initialCount: totalUnread,
-          remaining: keepCleaning ? remaining : 0,
-          progressPct: progressPct,
-          finished: !keepCleaning,
-          error: false
-        }
-      });
-
-      if (!keepCleaning) {
-        if (refreshInterval) clearInterval(refreshInterval);
-        if (isGmailActive && tabId) {
-          setTimeout(() => {
-            browser.tabs.sendMessage(tabId, { type: "REFRESH_GMAIL" }).catch(() => {});
-          }, 1000);
-        }
-      }
-    }
-  } catch (err) {
-    console.error("Cleaning error:", err);
-    await browser.storage.local.set({
-      cleaningState: {
-        active: false,
-        finished: false,
-        error: true,
-        errorMessage: err.message || "Network error"
-      }
-    });
-  } finally {
-    isCleaning = false;
+  var action = e.parameter.action;
+  if (action === "status") {
+    return response({ status: "success", unreadCount: getUnreadBatchCount(), supportsFullCount: true });
   }
+
+  if (action === "count") {
+    return response(countUnreadThreads());
+  }
+
+  if (action === "clean") {
+    var threads = GmailApp.search('is:unread', 0, 500);
+    var processed = 0;
+    for (var i = 0; i < threads.length; i += 100) {
+      var chunk = threads.slice(i, i + 100);
+      GmailApp.markThreadsRead(chunk);
+      processed += chunk.length;
+    }
+    var remainingThreads = GmailApp.search('is:unread', 0, 500);
+    return response({ status: "success", processed: processed, remaining: remainingThreads.length, hasMore: remainingThreads.length > 0 });
+  }
+
+  return response({ status: "error", message: "Invalid action" });
+}
+
+function safeTestRun() {
+  var count = getUnreadBatchCount();
+  Logger.log("SUCCESS: Authorized! Unread threads (up to 500): " + count);
+}
+
+function getUnreadBatchCount() {
+  return GmailApp.search('is:unread', 0, 500).length;
+}
+
+// Count *threads*, not individual messages. Stop scanning after 15 seconds
+// or 100,000 threads to avoid excessive quota use. An incomplete count is
+// deliberately labeled as such; paging a live inbox is always an estimate.
+function countUnreadThreads() {
+  var total = 0;
+  var deadline = Date.now() + 15000;
+  while (total < 100000 && Date.now() < deadline) {
+    var page = GmailApp.search('is:unread', total, 500);
+    total += page.length;
+    if (page.length < 500) {
+      return { status: "success", unreadCount: total, countComplete: true };
+    }
+  }
+  return { status: "success", unreadCount: total, countComplete: false };
+}
+
+function response(data) {
+  return ContentService.createTextOutput(JSON.stringify(data)).setMimeType(ContentService.MimeType.JSON);
 }

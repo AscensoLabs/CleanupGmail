@@ -47,6 +47,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   let pendingStart = false;
   let pendingStop = false;
   let statusSequence = 0;
+  let stopCountdownTimer = null;
+  let stopDeadlineCheckedRunId = null;
   let isEditMode = false;
 
   whyLink.addEventListener("click", (e) => {
@@ -142,28 +144,31 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   copyScriptBtn.addEventListener("click", () => {
-    const code = `function doGet(e) {
+    const code = `// Paste this script into your own Google Apps Script project.
+// Keep the existing web app URL by editing the current deployment to a new version.
+function doGet(e) {
   if (!e || !e.parameter) {
     var count = getUnreadBatchCount();
-    Logger.log("TEST SUCCESSFUL: Authorized! Found " + count + " unread emails.");
+    Logger.log("TEST SUCCESSFUL: Authorized! Found " + count + " unread threads.");
     return response({ status: "success", message: "Test successful!", unreadCount: count });
   }
 
   var action = e.parameter.action;
-
   if (action === "status") {
-    return response({ status: "success", unreadCount: getUnreadBatchCount() });
+    return response({ status: "success", unreadCount: getUnreadBatchCount(), supportsFullCount: true });
+  }
+
+  if (action === "count") {
+    return response(countUnreadThreads());
   }
 
   if (action === "clean") {
     var threads = GmailApp.search('is:unread', 0, 500);
     var processed = 0;
-    if (threads.length > 0) {
-      for (var i = 0; i < threads.length; i += 100) {
-        var chunk = threads.slice(i, i + 100);
-        GmailApp.markThreadsRead(chunk);
-        processed += chunk.length;
-      }
+    for (var i = 0; i < threads.length; i += 100) {
+      var chunk = threads.slice(i, i + 100);
+      GmailApp.markThreadsRead(chunk);
+      processed += chunk.length;
     }
     var remainingThreads = GmailApp.search('is:unread', 0, 500);
     return response({ status: "success", processed: processed, remaining: remainingThreads.length, hasMore: remainingThreads.length > 0 });
@@ -174,11 +179,27 @@ document.addEventListener("DOMContentLoaded", async () => {
 
 function safeTestRun() {
   var count = getUnreadBatchCount();
-  Logger.log("SUCCESS: Authorized! Unread threads: " + count);
+  Logger.log("SUCCESS: Authorized! Unread threads (up to 500): " + count);
 }
 
 function getUnreadBatchCount() {
   return GmailApp.search('is:unread', 0, 500).length;
+}
+
+// Count *threads*, not individual messages. Stop scanning after 15 seconds
+// or 100,000 threads to avoid excessive quota use. An incomplete count is
+// deliberately labeled as such; paging a live inbox is always an estimate.
+function countUnreadThreads() {
+  var total = 0;
+  var deadline = Date.now() + 15000;
+  while (total < 100000 && Date.now() < deadline) {
+    var page = GmailApp.search('is:unread', total, 500);
+    total += page.length;
+    if (page.length < 500) {
+      return { status: "success", unreadCount: total, countComplete: true };
+    }
+  }
+  return { status: "success", unreadCount: total, countComplete: false };
 }
 
 function response(data) {
@@ -485,33 +506,75 @@ function response(data) {
     createProfileLink.classList.toggle("hidden", locked);
   }
 
+  function formatETA(seconds) {
+    if (seconds >= 3600) return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
+    if (seconds >= 60) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+    return `${seconds}s`;
+  }
+
+  function showStopCountdown(state) {
+    const tick = () => {
+      if (!currentState?.active || currentState.runId !== state.runId) return;
+      const seconds = Math.max(0, Math.ceil((state.stopDeadline - Date.now()) / 1000));
+      progressText.textContent = seconds > 0
+        ? `Stopping: waiting up to ${seconds}s for the last Google batch…`
+        : "Stopping locally…";
+      if (seconds === 0 && stopDeadlineCheckedRunId !== state.runId) {
+        stopDeadlineCheckedRunId = state.runId;
+        browser.runtime.sendMessage({ type: "GET_CLEANING_STATE" })
+          .then(response => { if (response?.success) applyState(response.state); })
+          .catch(() => {});
+      }
+    };
+    tick();
+    stopCountdownTimer = setInterval(tick, 250);
+  }
+
   function updateUIFromState(state) {
+    if (stopCountdownTimer !== null) clearInterval(stopCountdownTimer);
+    stopCountdownTimer = null;
     const busy = Boolean(state?.active || pendingStart);
     adjustPolling(false);
     setProfileControlsLocked(busy);
     stopBtn.classList.toggle("hidden", !state?.active);
     stopBtn.disabled = !state?.active || state.phase === "stopping" || pendingStop;
-    stopBtn.textContent = state?.phase === "stopping" ? "Stopping…" : "Stop cleaning";
+    stopBtn.textContent = state?.phase === "stopping" || pendingStop ? "Stopping…" : "Stop cleaning";
 
     if (busy) {
       showMainView();
       exitEditMode();
       startBtn.classList.remove("hidden");
       startBtn.disabled = true;
-      startBtn.textContent = state?.phase === "stopping" ? "Stopping…" : "Processing…";
+      startBtn.textContent = state?.phase === "stopping" || pendingStop ? "Stopping…" : "Processing…";
       successNotification.classList.add("hidden");
       unregisteredNotice.classList.add("hidden");
       progressContainer.classList.remove("hidden");
-      const pct = state?.active ? state.progressPct || 0 : 0;
+      const pct = state?.active && state.totalEstimateAvailable ? state.progressPct || 0 : 0;
       const processed = state?.active ? state.processed || 0 : 0;
       progressFill.style.width = pct + "%";
       progressText.textContent = state?.phase === "stopping"
-        ? "Stop requested. Waiting for the current Google batch to finish…"
-        : state?.phase === "starting" || !state?.active
-          ? "Connecting to Google Cloud…"
-          : `${processed.toLocaleString()} threads marked as read (${pct}% estimated)…`;
+        ? "Stop requested. Waiting briefly for the current Google batch…"
+        : state?.phase === "counting"
+          ? "Counting unread threads to estimate total cleanup time…"
+          : state?.phase === "starting" || !state?.active
+            ? "Connecting to Google Cloud…"
+            : state.totalEstimateAvailable
+              ? `${processed.toLocaleString()} of ~${state.initialCount.toLocaleString()} threads marked as read (${pct}% estimated)…`
+              : `${processed.toLocaleString()} threads marked as read (total unknown)…`;
+      if (state?.phase === "stopping" && Number.isFinite(state.stopDeadline)) {
+        showStopCountdown(state);
+      } else if (state?.phase === "running" && !pendingStop) {
+        if (Number.isFinite(state.etaSeconds)) {
+          const estimate = formatETA(state.etaSeconds);
+          progressText.textContent += state.etaIsNext500Only
+            ? ` Next 500 threads: ~${estimate}; total time unknown.`
+            : ` Estimated time left: ~${estimate}.`;
+        } else {
+          progressText.textContent += " Calculating estimated time…";
+        }
+      }
       if (state?.active && state.phase !== "starting") {
-        unreadCountEl.textContent = formatUnread(state.remaining || 0);
+        unreadCountEl.textContent = state.remainingEstimated ? "~" + (state.remaining || 0).toLocaleString() : formatUnread(state.remaining || 0);
       }
       return;
     }
@@ -532,8 +595,10 @@ function response(data) {
       startBtn.classList.toggle("hidden", !activeWebUrl || currentUnreadCount === 0);
       progressContainer.classList.remove("hidden");
       progressFill.style.width = (state.progressPct || 0) + "%";
-      progressText.textContent = `Stopped. ${(state.processed || 0).toLocaleString()} threads marked as read. Already-read threads stay read.`;
-      unreadCountEl.textContent = formatUnread(state.remaining || 0);
+      progressText.textContent = state.lastBatchUnconfirmed
+        ? `Stopped locally. ${(state.processed || 0).toLocaleString()} threads confirmed read. Google may still finish the last batch (up to 500 threads). Check Gmail before restarting.`
+        : `Stopped. ${(state.processed || 0).toLocaleString()} threads marked as read. Already-read threads stay read.`;
+      unreadCountEl.textContent = state.lastBatchUnconfirmed ? "Unknown" : formatUnread(state.remaining || 0);
     } else if (state.error) {
       unregisteredText.textContent = state.errorMessage || "Unable to process emails.";
       createProfileLink.classList.add("hidden");
@@ -546,6 +611,8 @@ function response(data) {
 
   startBtn.addEventListener("click", async () => {
     if (!activeWebUrl || startBtn.disabled || currentState?.active || pendingStart) return;
+    if (currentState?.lastBatchUnconfirmed && currentState.profileId === currentActiveId &&
+        !confirm("Google may still be processing the previous batch. Have you checked Gmail and do you want to start a new cleanup?")) return;
     pendingStart = true;
     statusSequence++;
     exitEditMode();

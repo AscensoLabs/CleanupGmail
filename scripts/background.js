@@ -1,5 +1,7 @@
 // The background page is the only writer of cleaningState. A stop request is
-// cooperative: it never aborts an already-dispatched Google Apps Script call.
+// cooperative: an already-dispatched Google Apps Script call may finish on the
+// server, even if the browser stops waiting for its response.
+const STOP_GRACE_MS = 5000;
 let activeRun = null;
 
 browser.runtime.onMessage.addListener((message) => {
@@ -23,7 +25,13 @@ function publish(run, patch) {
 
 async function getCleaningState() {
   const run = activeRun;
-  if (run) return { success: true, state: { ...run.state } };
+  if (run) {
+    // A throttled background timer must not leave a reopened popup stopping.
+    if (run.stopRequested && run.inFlight && Date.now() >= run.state.stopDeadline) {
+      run.inFlight.stopWaiting();
+    }
+    return { success: true, state: { ...run.state } };
+  }
 
   const { cleaningState } = await browser.storage.local.get("cleaningState");
   // A new run may have started while storage was being read.
@@ -31,11 +39,20 @@ async function getCleaningState() {
   if (cleaningState && cleaningState.active) {
     // The browser/background restarted. The last Google request may still
     // finish, but this extension is no longer initiating any new batches.
+    if (cleaningState.phase === "stopping") {
+      return {
+        success: true,
+        state: {
+          ...cleaningState, active: false, finished: false, stopped: true,
+          error: false, phase: "stopped", lastBatchUnconfirmed: true
+        }
+      };
+    }
     return {
       success: true,
       state: {
         ...cleaningState, active: false, finished: false, error: true,
-        phase: "error",
+        phase: "error", lastBatchUnconfirmed: true,
         errorMessage: "The previous run was interrupted. Its last Google batch may still finish. Check Gmail before starting again."
       }
     };
@@ -52,6 +69,7 @@ async function handleStartCleaning(message) {
   const initial = Math.max(0, Number(message.initialCount) || 0);
   const run = {
     webAppUrl, isGmailActive, tabId, stopRequested: false, wakeDelay: null,
+    inFlight: null, batchUnconfirmed: false, startedAt: null,
     writes: Promise.resolve(),
     state: {
       runId: crypto.randomUUID(), profileId, phase: "starting",
@@ -76,9 +94,24 @@ async function handleStopCleaning(message) {
   if (!run || !run.state.active || message.runId !== run.state.runId) {
     return { success: false, error: "This cleaning run is no longer active." };
   }
-  run.stopRequested = true;
+  if (!run.stopRequested) {
+    run.stopRequested = true;
+    run.state.stopDeadline = Date.now() + (run.inFlight?.action === "clean" ? STOP_GRACE_MS : 0);
+  }
+  const write = publish(run, { phase: "stopping" });
   if (run.wakeDelay) run.wakeDelay();
-  await publish(run, { phase: "stopping" });
+  if (run.inFlight) {
+    const flight = run.inFlight;
+    if (flight.action !== "clean") {
+      // This request is read-only. No need to wait for Google at all.
+      flight.stopWaiting();
+    } else if (flight.stopTimer === null) {
+      // Give a submitted batch a short chance to report its exact count.
+      // Never remain stuck on Stopping if the network/server does not respond.
+      flight.stopTimer = setTimeout(flight.stopWaiting, STOP_GRACE_MS);
+    }
+  }
+  await write;
   return { success: true, state: { ...run.state } };
 }
 
@@ -95,15 +128,45 @@ function delayBetweenBatches(run) {
   });
 }
 
-async function request(run, action) {
+async function request(run, action, timeoutMs = null) {
   const url = new URL(run.webAppUrl);
   url.searchParams.set("action", action);
   url.searchParams.set("t", Date.now().toString());
-  const res = await fetch(url.toString(), { cache: "no-store" });
-  if (!res.ok) throw new Error("Google Web App request failed.");
-  const data = await res.json();
-  if (data.status !== "success") throw new Error(data.message || "Google Web App returned an error.");
-  return data;
+  const controller = new AbortController();
+  const flight = { action, stopTimer: null, stopWaiting: null };
+  let abandoned = false;
+  let requestTimer = null;
+  const cancellation = new Promise((_, reject) => {
+    flight.stopWaiting = () => {
+      if (abandoned) return;
+      abandoned = true;
+      reject(new Error("Stopped waiting for the Google response."));
+      // This aborts the local HTTP request, NOT the Google server execution.
+      controller.abort();
+    };
+  });
+  run.inFlight = flight;
+  if (action === "clean") run.batchUnconfirmed = true;
+  if (timeoutMs !== null) requestTimer = setTimeout(flight.stopWaiting, timeoutMs);
+
+  const response = (async () => {
+    const res = await fetch(url.toString(), {
+      cache: "no-store", signal: controller.signal
+    });
+    if (!res.ok) throw new Error("Google Web App request failed.");
+    const data = await res.json();
+    if (data.status !== "success") throw new Error(data.message || "Google Web App returned an error.");
+    return data;
+  })();
+
+  try {
+    // The explicit race also works if a fetch implementation ignores abort.
+    return await Promise.race([response, cancellation]);
+  } finally {
+    if (flight.stopTimer !== null) clearTimeout(flight.stopTimer);
+    if (requestTimer !== null) clearTimeout(requestTimer);
+    if (run.inFlight === flight) run.inFlight = null;
+  }
 }
 
 function refreshGmail(run, type = "REFRESH_GMAIL") {
@@ -121,10 +184,28 @@ async function runCleaningLoop(run) {
       if (!Number.isSafeInteger(status.unreadCount) || status.unreadCount < 0) {
         throw new Error("Invalid unread count from Google Web App.");
       }
-      completed = status.unreadCount === 0;
+      let total = status.unreadCount;
+      let totalEstimateAvailable = total < 500;
+      if (!run.stopRequested && status.supportsFullCount === true && total >= 500) {
+        await publish(run, { phase: "counting", initialCount: total, remaining: total });
+        if (!run.stopRequested) {
+          try {
+            const count = await request(run, "count", 20000);
+            if (count.countComplete === true && Number.isSafeInteger(count.unreadCount) && count.unreadCount >= 0) {
+              total = count.unreadCount;
+              totalEstimateAvailable = true;
+            }
+          } catch (err) {
+            if (run.stopRequested) throw err;
+            // Full count is optional; don't prevent cleanup on old, slow, or
+            // quota-limited deployments. Fall back to the legacy capped count.
+          }
+        }
+      }
+      completed = total === 0;
       await publish(run, {
-        phase: "running", initialCount: status.unreadCount,
-        remaining: status.unreadCount
+        phase: "running", initialCount: total, remaining: total,
+        totalEstimateAvailable, remainingEstimated: totalEstimateAvailable && total >= 500
       });
     }
     if (!run.stopRequested && run.state.remaining > 0 && run.isGmailActive && run.tabId != null) {
@@ -132,20 +213,41 @@ async function runCleaningLoop(run) {
     }
 
     while (!run.stopRequested && run.state.remaining > 0) {
+      if (run.startedAt === null) run.startedAt = Date.now();
       const data = await request(run, "clean");
       if (!Number.isSafeInteger(data.processed) || data.processed < 0 ||
           !Number.isSafeInteger(data.remaining) || data.remaining < 0 ||
           typeof data.hasMore !== "boolean") {
         throw new Error("Invalid batch response from Google Web App.");
       }
+      run.batchUnconfirmed = false;
       const processed = run.state.processed + data.processed;
-      const remaining = data.hasMore ? data.remaining : 0;
-      const initialCount = Math.max(run.state.initialCount, processed + remaining);
+      let remaining = data.hasMore ? data.remaining : 0;
+      let totalEstimateAvailable = !data.hasMore || data.remaining < 500;
+      let remainingEstimated = false;
+      if (data.hasMore && data.remaining >= 500 && run.state.totalEstimateAvailable) {
+        const expected = run.state.initialCount - processed;
+        if (expected >= data.remaining) {
+          remaining = expected;
+          totalEstimateAvailable = true;
+          remainingEstimated = true;
+        }
+      }
+      const initialCount = totalEstimateAvailable ? processed + remaining
+        : Math.max(run.state.initialCount, processed + remaining);
       const progressPct = remaining > 0
         ? Math.min(99, Math.round(100 * processed / Math.max(1, initialCount)))
         : 100;
+      // Estimate using the measured pace, including pauses between batches.
+      // The existing Google script reports at most 500 remaining threads.
+      const elapsedMs = Math.max(1, Date.now() - run.startedAt);
+      const etaThreads = totalEstimateAvailable ? remaining : Math.min(remaining, 500);
+      const etaSeconds = etaThreads > 0 && processed > 0
+        ? Math.max(1, Math.ceil((elapsedMs / processed * etaThreads + 1500) / 1000))
+        : null;
       // Count the final batch too, including one that completes after Stop.
-      await publish(run, { processed, remaining, initialCount, progressPct });
+      await publish(run, { processed, remaining, initialCount, progressPct, etaSeconds,
+        totalEstimateAvailable, remainingEstimated, etaIsNext500Only: !totalEstimateAvailable });
 
       if (!data.hasMore) { completed = true; break; }
       if (!data.processed || !remaining) {
@@ -158,18 +260,26 @@ async function runCleaningLoop(run) {
     const finished = completed;
     await publish(run, {
       active: false, phase: finished ? "finished" : "stopped",
-      finished, stopped: !finished,
+      finished, stopped: !finished, lastBatchUnconfirmed: false,
       ...(finished ? { remaining: 0, progressPct: 100 } : {})
     });
     // A cancelled run does not hard-reload Gmail or pretend it completed.
     refreshGmail(run, finished ? "RELOAD_PAGE" : "REFRESH_GMAIL");
   } catch (err) {
-    await publish(run, {
-      active: false, phase: "error", finished: false, stopped: false, error: true,
-      errorMessage: run.stopRequested
-        ? "No further batches will start. Google did not confirm the last batch. Check Gmail for the final unread count."
-        : "Unable to confirm the last Google batch. Check Gmail before trying again."
-    });
+    if (run.stopRequested) {
+      await publish(run, {
+        active: false, phase: "stopped", finished: false, stopped: true, error: false,
+        lastBatchUnconfirmed: run.batchUnconfirmed
+      });
+    } else {
+      await publish(run, {
+        active: false, phase: "error", finished: false, stopped: false, error: true,
+        lastBatchUnconfirmed: run.batchUnconfirmed,
+        errorMessage: run.batchUnconfirmed
+          ? "Unable to confirm the last Google batch. Check Gmail before trying again."
+          : "Unable to communicate with the Google Web App."
+      });
+    }
     refreshGmail(run);
   } finally {
     if (refreshInterval !== null) clearInterval(refreshInterval);
