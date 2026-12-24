@@ -46,7 +46,8 @@ function harness(savedState) {
     "setInterval", "clearInterval", "URL", "console", source);
   execute(browser, (url, options) => {
     const reply = deferred();
-    calls.push({ action: new URL(url).searchParams.get("action"), signal: options.signal, ...reply });
+    const params = new URL(url).searchParams;
+    calls.push({ action: params.get("action"), runId: params.get("runId"), signal: options.signal, ...reply });
     return reply.promise;
   }, { randomUUID: () => "run-" + ++nextId }, setTimer, clearTimer, setTimer, clearTimer, URL, console);
   const send = msg => listener(msg);
@@ -368,4 +369,193 @@ test("Google script counts all unread threads across pages; normal status remain
   assert.equal(count.countComplete, true);
   assert.equal(count.unreadCount, 1234);
   assert.deepEqual(offsets, [0, 500, 1000]);
+});
+
+async function startTrackedBatch(h, total = 240) {
+  const started = await h.start(total);
+  const runId = started.state.runId;
+  await until(() => h.calls.length === 1);
+  h.reply(0, { status: "success", unreadCount: total, supportsRunProgress: true, chunkLimit: 100 });
+  await until(() => h.calls.length === 2);
+  assert.equal(h.calls[1].action, "startRun");
+  assert.equal(h.calls[1].runId, runId);
+  h.reply(1, { status: "success", runId, phase: "running", chunkLimit: 100 });
+  await until(() => h.calls.length === 3);
+  assert.equal(h.calls[2].action, "clean");
+  assert.equal(h.calls[2].runId, runId);
+  return runId;
+}
+
+test("updated extension negotiates tracked runs and uses cumulative 100-thread progress", async () => {
+  const h = harness();
+  const runId = await startTrackedBatch(h);
+  h.reply(2, { status: "success", runId, processed: 100, totalProcessed: 100, remaining: 140, hasMore: true, lastChunkUnconfirmed: false });
+  await until(() => h.timers.size === 2);
+  assert.equal(h.state.processed, 100);
+  assert.equal(h.state.chunkLimit, 100);
+  h.fireTimer(500);
+  await until(() => h.calls.length === 4);
+  h.reply(3, { status: "success", runId, processed: 100, totalProcessed: 200, remaining: 40, hasMore: true, lastChunkUnconfirmed: false });
+  await until(() => h.state.processed === 200 && h.timers.size === 2);
+  assert.equal(h.state.remaining, 40);
+  await h.stop(runId);
+  await until(() => h.calls.length === 5);
+  assert.equal(h.calls[4].action, "cancel");
+  assert.equal(h.calls[4].runId, runId);
+  h.reply(4, { status: "success", runId, phase: "stopped", busy: false, cancelled: true,
+    totalProcessed: 200, remaining: 40, lastChunkUnconfirmed: false });
+  await until(() => h.state.phase === "stopped");
+  assert.equal(h.state.serverCancelConfirmed, true);
+  assert.equal(h.state.processed, 200);
+  assert.equal(h.activeCalls, 2);
+});
+
+test("cancel control request is independent of a hung tracked clean request", async () => {
+  const h = harness();
+  const runId = await startTrackedBatch(h);
+  await h.stop(runId);
+  await until(() => h.calls.length === 4);
+  assert.equal(h.calls[3].action, "cancel");
+  assert.equal(h.calls[2].signal.aborted, false);
+  h.reply(3, { status: "success", runId, phase: "stopping", busy: true, cancelled: true,
+    totalProcessed: 0, remaining: null, lastChunkUnconfirmed: true });
+  await until(() => h.timers.size === 2);
+  // Let the five-second budget expire without a clean response.
+  h.fireTimer(5000);
+  await until(() => h.state.phase === "stopped");
+  assert.equal(h.calls[2].signal.aborted, true);
+  assert.equal(h.state.chunkLimit, 100);
+  assert.equal(h.state.serverCancelConfirmed, true);
+  assert.equal(h.state.lastBatchUnconfirmed, true);
+  assert.equal(h.activeCalls, 1);
+});
+
+test("server-cancelled zero-work response is stopped rather than a batch error", async () => {
+  const h = harness();
+  const runId = await startTrackedBatch(h);
+  await h.stop(runId);
+  await until(() => h.calls.length === 4);
+  h.reply(3, { status: "success", runId, phase: "stopping", busy: true, cancelled: true,
+    totalProcessed: 0, remaining: null, lastChunkUnconfirmed: false });
+  h.reply(2, { status: "success", runId, phase: "stopped", processed: 0, totalProcessed: 0,
+    cancelled: true, remaining: 240, hasMore: true, lastChunkUnconfirmed: false });
+  await until(() => h.state.phase === "stopped");
+  assert.equal(h.state.error, false);
+  assert.equal(h.state.processed, 0);
+  assert.equal(h.state.lastBatchUnconfirmed, false);
+  assert.equal(h.activeCalls, 1);
+});
+
+function scriptHarness(initial = 250) {
+  const backend = readFileSync("scripts/backend-script.js", "utf8");
+  let unread = Array.from({ length: initial }, (_, i) => i);
+  const props = new Map();
+  const marks = [];
+  let locked = false;
+  const hooks = { beforeSearch: null, duringMark: null };
+  const GmailApp = {
+    search(query, start, max) {
+      assert.equal(locked, false);
+      assert.equal(query, "is:unread");
+      if (hooks.beforeSearch) {
+        const hook = hooks.beforeSearch;
+        hooks.beforeSearch = null;
+        hook();
+      }
+      return unread.slice(start, start + max);
+    },
+    markThreadsRead(threads) {
+      assert.equal(locked, false);
+      marks.push(threads.length);
+      if (hooks.duringMark) {
+        const hook = hooks.duringMark;
+        hooks.duringMark = null;
+        hook();
+      }
+      const read = new Set(threads);
+      unread = unread.filter(id => !read.has(id));
+    }
+  };
+  const ContentService = { MimeType: { JSON: "json" }, createTextOutput(content) {
+    return { setMimeType() { return JSON.parse(content); } };
+  }};
+  const PropertiesService = { getScriptProperties() {
+    return { getProperty: key => props.get(key) || null, setProperty: (key, value) => props.set(key, value) };
+  }};
+  const LockService = { getScriptLock() { return {
+    tryLock() { assert.equal(locked, false); locked = true; return true; },
+    releaseLock() { assert.equal(locked, true); locked = false; }
+  }; }};
+  const Utilities = { getUuid: () => "legacy-id" };
+  const doGet = new Function("GmailApp", "ContentService", "PropertiesService", "LockService", "Utilities",
+    backend + "\nreturn doGet;")(GmailApp, ContentService, PropertiesService, LockService, Utilities);
+  const call = (action, runId) => doGet({ parameter: { action, ...(runId ? { runId } : {}) } });
+  return { call, marks, hooks, get remaining() { return unread.length; } };
+}
+
+test("server stores cumulative running counts, then rejects mutation after cancellation", () => {
+  const s = scriptHarness();
+  assert.equal(s.call("status").supportsRunProgress, true);
+  assert.equal(s.call("startRun", "run-1").status, "success");
+  assert.equal(s.call("clean", "run-1").totalProcessed, 100);
+  assert.equal(s.call("progress", "run-1").totalProcessed, 100);
+  assert.equal(s.call("clean", "run-1").totalProcessed, 200);
+  assert.equal(s.call("cancel", "run-1").phase, "stopped");
+  const stopped = s.call("clean", "run-1");
+  assert.equal(stopped.cancelled, true);
+  assert.equal(stopped.totalProcessed, 200);
+  assert.deepEqual(s.marks, [100, 100]);
+  assert.equal(s.remaining, 50);
+});
+
+test("server checks the stop flag again after search and before marking a chunk", () => {
+  const s = scriptHarness();
+  s.call("startRun", "run-1");
+  s.hooks.beforeSearch = () => {
+    assert.equal(s.call("cancel", "run-1").phase, "stopping");
+  };
+  const result = s.call("clean", "run-1");
+  assert.equal(result.phase, "stopped");
+  assert.equal(result.processed, 0);
+  assert.equal(result.totalProcessed, 0);
+  assert.deepEqual(s.marks, []);
+});
+
+test("cancel during a Gmail mutation allows only the active 100-thread chunk to finish", () => {
+  const s = scriptHarness();
+  s.call("startRun", "run-1");
+  s.hooks.duringMark = () => {
+    const ack = s.call("cancel", "run-1");
+    assert.equal(ack.busy, true);
+    assert.equal(ack.lastChunkUnconfirmed, true);
+    assert.equal(ack.cancelled, true);
+  };
+  const result = s.call("clean", "run-1");
+  assert.equal(result.phase, "stopped");
+  assert.equal(result.totalProcessed, 100);
+  assert.equal(result.lastChunkUnconfirmed, false);
+  assert.equal(s.call("clean", "run-1").processed, 0);
+  assert.deepEqual(s.marks, [100]);
+});
+
+test("server guard rejects overlapping runs, stale IDs and late registration after cancellation", () => {
+  const s = scriptHarness();
+  assert.equal(s.call("cancel", "late").cancelled, true);
+  assert.equal(s.call("startRun", "late").status, "error");
+  assert.equal(s.call("startRun", "run-1").status, "success");
+  assert.equal(s.call("startRun", "run-2").status, "error");
+  assert.equal(s.call("clean", "run-2").status, "error");
+  assert.equal(s.call("cancel", "run-2").status, "error");
+  assert.equal(s.call("clean").status, "error");
+  s.call("cancel", "run-1");
+  assert.equal(s.call("startRun", "run-2").status, "success");
+  assert.equal(s.call("clean", "run-1").status, "error");
+  assert.deepEqual(s.marks, []);
+});
+
+test("legacy extension still processes up to 500 threads with the old response format", () => {
+  const s = scriptHarness(550);
+  assert.deepEqual(s.call("clean"), { status: "success", processed: 500, remaining: 50, hasMore: true });
+  assert.deepEqual(s.call("clean"), { status: "success", processed: 50, remaining: 0, hasMore: false });
+  assert.deepEqual(s.marks, [100, 100, 100, 100, 100, 50]);
 });
