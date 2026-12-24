@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "CleanupGmail",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "A privacy-focused Firefox extension to bulk-mark thousands of Gmail messages as read.",
   "browser_specific_settings": {
     "gecko": {
