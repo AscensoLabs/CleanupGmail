@@ -47,17 +47,18 @@
 
       <!-- Stat Box -->
       <div class="stat-box">
-        <span class="stat-label">Total Unread Emails</span>
+        <span class="stat-label">Unread Gmail Threads</span>
         <span id="unreadCount" class="stat-value">--</span>
       </div>
 
       <!-- Main Action Button -->
       <button id="startCleanBtn" class="primary-btn" title="All unread emails in your Gmail account will be marked as read, please note you cannot undo this bulk action.">Mark all emails as read</button>
+      <button id="stopCleanBtn" class="stop-btn hidden" type="button" title="Stop after the current Google batch; emails already marked as read stay read">Stop cleaning</button>
 
       <!-- Real Percentage Progress Bar -->
       <div id="progressContainer" class="hidden">
         <div class="progress-bar"><div id="progressFill"></div></div>
-        <p id="progressText">0% complete...</p>
+        <p id="progressText" role="status" aria-live="polite">0% complete...</p>
       </div>
 
       <!-- Success Banner -->
