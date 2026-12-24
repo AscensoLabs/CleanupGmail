@@ -21,6 +21,7 @@ It is fully open-source (**GPLv3**), completely transparent, and 100% controlled
 
 ## Key Features
 - **One-Click Bulk Clear:** Instantly wipe out 99,999+ unread counts and silence those push notifications for good.
+- **Stop a Running Cleanup:** Cancel further batches without undoing already-read emails, even after reopening the popup.
 - **Real-Time Feedback:** Watch the progress bar update live as the cloud processes your emails. No more wondering if it actually worked!
 - **Multi-Account Support:** Seamlessly switch between Personal, Work, or side-hustle Gmail profiles. 
 - **Cross-Device Sync:** Native Firefox Sync securely backs up your profiles so they are ready on all your devices.
@@ -56,6 +57,12 @@ Install the **CleanupGmail** extension from the official [Firefox Add-ons store]
 
 You're done! You can now clear thousands of unread emails with a single click.
 
+### Stop an active cleanup
+
+Open the extension popup on the Firefox installation that started the cleanup and click **Stop cleaning**. The button changes to **Stopping…** while the current Google Apps Script request finishes. A request already sent to Google may still mark up to 500 unread threads as read; stopping prevents the extension from sending any further cleanup requests. Already-read threads stay read, and the extension reports how many threads were confirmed processed. Once stopped, you can start a new cleanup if desired.
+
+Existing Apps Script deployments work with Stop; no new deployment, permissions or server changes are required. If the browser is closed or the last request fails, check Gmail before starting again, since Google may still finish processing that request.
+
 ---
 
 ## Developer Setup (Building from Source)
@@ -65,3 +72,8 @@ If you'd like to inspect the code, modify the extension, or load it as a tempora
 1. **Clone the Repository**:
    ```bash
    git clone https://github.com/AscensoLabs/CleanupGmail.git
+   ```
+
+### Automated tests
+
+With Node.js 20 or later, run `node --test tests/*.test.cjs`. Tests simulate the extension and Google responses; they do not access a Gmail account.

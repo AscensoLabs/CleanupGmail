@@ -350,3 +350,19 @@ select option.add-account-option {
 .status-msg.success { color: #137333; }
 .status-msg.error { color: #c5221f; }
 .status-msg.info { color: #1a73e8; }
+
+/* Cancellation is distinct from the disabled processing button. */
+.stop-btn {
+  width: 100%;
+  margin-top: 8px;
+  padding: 9px;
+  border: 1px solid #c5221f;
+  border-radius: 6px;
+  color: #c5221f;
+  background: #fff;
+  font-weight: 600;
+  cursor: pointer;
+}
+.stop-btn:hover:not(:disabled) { background: #fce8e6; }
+.stop-btn:disabled { opacity: 0.65; cursor: not-allowed; }
+.stop-btn:focus-visible { outline: 2px solid #1a73e8; outline-offset: 2px; }

@@ -1,0 +1,21 @@
+name: Extension tests
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check extension JavaScript syntax
+        run: |
+          node --check scripts/background.js
+          node --check popup/popup.js
+      - name: Run simulated extension cancellation tests
+        run: node --test tests/*.test.cjs

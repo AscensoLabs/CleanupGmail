@@ -21,6 +21,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   const unreadCountEl = document.getElementById("unreadCount");
   
   const startBtn = document.getElementById("startCleanBtn");
+  const stopBtn = document.getElementById("stopCleanBtn");
   
   const progressContainer = document.getElementById("progressContainer");
   const progressFill = document.getElementById("progressFill");
@@ -42,7 +43,10 @@ document.addEventListener("DOMContentLoaded", async () => {
   
   let pollTimer = null;
   let currentPollIsActive = null;
-  let localNotified = false;
+  let currentState = null;
+  let pendingStart = false;
+  let pendingStop = false;
+  let statusSequence = 0;
   let isEditMode = false;
 
   whyLink.addEventListener("click", (e) => {
@@ -63,6 +67,10 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   localProfiles = syncData.profiles || [];
   let currentActiveId = localData.activeProfileId;
+  // Ask the background page whether a run is still alive, rather than
+  // guessing from the age of a progress update (Google batches can be slow).
+  const initialState = await browser.runtime.sendMessage({ type: "GET_CLEANING_STATE" }).catch(() => null);
+  currentState = initialState?.success ? initialState.state : localData.cleaningState;
   // --------------------------------------
 
   function exitEditMode() {
@@ -242,6 +250,7 @@ function response(data) {
       setActiveProfile(matchedProfile);
     } else if (detectedEmail) {
       populateDropdown(null);
+      currentActiveId = null;
       
       unregisteredText.textContent = "This Add-on does not have a profile configured for ";
       const emailStrong = document.createElement("strong");
@@ -271,12 +280,16 @@ function response(data) {
 
   function setActiveProfile(profile) {
     if (!profile) return;
+    currentActiveId = profile.id;
     activeWebUrl = profile.url;
     activeUrlInput.value = profile.url;
-    fetchStatus();
+    currentUnreadCount = 0;
+    updateUIFromState(currentState);
+    if (!currentState?.active) fetchStatus();
   }
 
   profileSelect.addEventListener("change", async (e) => {
+    if (currentState?.active || pendingStart) return;
     const val = e.target.value;
     if (val === "__NONE__") return;
     const p = localProfiles.find((item) => item.id === val);
@@ -371,214 +384,214 @@ function response(data) {
     pollTimer = setInterval(() => fetchStatus(true), intervalTime);
   }
 
+  // Only the background page can publish cleaning progress or terminal state.
+  // Status requests from the popup are read-only and ignored during a run.
   async function fetchStatus(isPolling = false) {
-    if (!activeWebUrl) return;
-
-    const currentStorage = await browser.storage.local.get("cleaningState");
-    const isActivelyCleaning = currentStorage.cleaningState && currentStorage.cleaningState.active;
-
-    if (!isActivelyCleaning && !isPolling) {
-      unreadCountEl.textContent = "Checking...";
-    }
+    if (!activeWebUrl || currentState?.active || pendingStart) return;
+    const sequence = ++statusSequence;
+    const url = activeWebUrl;
+    const profileId = currentActiveId;
+    const isCurrent = () => sequence === statusSequence &&
+      url === activeWebUrl && profileId === currentActiveId &&
+      !currentState?.active && !pendingStart;
+    if (!isPolling) unreadCountEl.textContent = "Checking...";
 
     try {
-      const res = await fetch(`${activeWebUrl}?action=status&t=${Date.now()}`, { cache: 'no-store' });
+      const endpoint = new URL(url);
+      endpoint.searchParams.set("action", "status");
+      endpoint.searchParams.set("t", Date.now().toString());
+      const res = await fetch(endpoint.toString(), { cache: "no-store" });
       const data = await res.json();
-      
-      if (data.status === "success") {
-        currentUnreadCount = typeof data.unreadCount === "number" ? data.unreadCount : 0;
-        
-        if (isActivelyCleaning) {
-          let state = currentStorage.cleaningState;
-          let initial = state.initialCount || currentUnreadCount;
-          if (currentUnreadCount > initial) initial = currentUnreadCount;
-          
-          let actualProcessed = initial - currentUnreadCount;
-          let keepCleaning = currentUnreadCount > 0;
-          let progressPct = keepCleaning ? Math.min(99, Math.round((actualProcessed / initial) * 100)) : 100;
-
-          const updatedState = {
-            ...state,
-            initialCount: initial,
-            remaining: currentUnreadCount,
-            processed: actualProcessed,
-            progressPct: progressPct,
-            active: keepCleaning,
-            finished: !keepCleaning,
-            lastUpdated: Date.now()
-          };
-
-          await browser.storage.local.set({ cleaningState: updatedState });
-        } else {
-          if (currentUnreadCount > 0 && currentStorage.cleaningState && currentStorage.cleaningState.finished) {
-             await browser.storage.local.remove("cleaningState");
-          }
-
-          unreadCountEl.textContent = currentUnreadCount.toLocaleString();
-          unregisteredNotice.classList.add("hidden");
-          createProfileLink.classList.remove("hidden");
-          
-          if (currentUnreadCount === 0) {
-            startBtn.classList.add("hidden");
-          } else {
-            startBtn.classList.remove("hidden");
-            startBtn.disabled = false;
-            startBtn.textContent = "Mark all emails as read";
-            successNotification.classList.add("hidden");
-          }
-        }
-      } else {
-        throw new Error("Invalid response");
-      }
+      if (!isCurrent()) return;
+      if (!res.ok || data.status !== "success" || !Number.isSafeInteger(data.unreadCount) ||
+          data.unreadCount < 0) throw new Error("Invalid response");
+      currentUnreadCount = data.unreadCount;
+      unreadCountEl.textContent = formatUnread(currentUnreadCount);
+      unregisteredNotice.classList.add("hidden");
+      createProfileLink.classList.remove("hidden");
+      startBtn.classList.toggle("hidden", currentUnreadCount === 0);
+      startBtn.disabled = false;
+      startBtn.textContent = "Mark all emails as read";
+      // Keep the stopped summary visible until a new run or profile change.
+      if (currentUnreadCount > 0) successNotification.classList.add("hidden");
     } catch (err) {
-      if (!isActivelyCleaning && !isPolling) {
-        unreadCountEl.textContent = "Error";
-        unregisteredText.textContent = "Unable to retrieve information from Google. Your current session is not logged into the Google account you have specified, or the Web App URL may be invalid.";
-        createProfileLink.classList.add("hidden");
-        unregisteredNotice.classList.remove("hidden");
-        startBtn.classList.add("hidden");
-      }
+      if (!isCurrent() || isPolling) return;
+      unreadCountEl.textContent = "Error";
+      unregisteredText.textContent = "Unable to retrieve information from Google. Check your Web App URL and Google account.";
+      createProfileLink.classList.add("hidden");
+      unregisteredNotice.classList.remove("hidden");
+      startBtn.classList.add("hidden");
     }
   }
 
-  // Sync UI state from background worker (always pulled from local storage)
-  updateUIFromState(localData.cleaningState);
+  function formatUnread(count) {
+    return count >= 500 ? "500+" : count.toLocaleString();
+  }
+
+  // Use storage events for live progress. They continue to work when the popup
+  // closes and reopens; the selected Gmail tab is not required for Stop.
   browser.storage.onChanged.addListener((changes, area) => {
-    // React to Background Job changes (Local Storage)
     if (area === "local" && changes.cleaningState) {
-      updateUIFromState(changes.cleaningState.newValue);
+      applyState(changes.cleaningState.newValue);
     }
   });
 
-  function updateUIFromState(state) {
-    if (!state) {
-      adjustPolling(false);
-      successNotification.classList.add("hidden");
-      progressContainer.classList.add("hidden");
-      editProfileBtn.disabled = false;
-      return;
+  function applyState(state) {
+    if (state && currentState && state.runId === currentState.runId &&
+        (state.revision || 0) < (currentState.revision || 0)) return;
+    const wasActive = currentState?.active;
+    currentState = state;
+    statusSequence++;
+    if (state?.active && state.profileId !== currentActiveId) {
+      const profile = localProfiles.find(p => p.id === state.profileId);
+      if (profile) {
+        populateDropdown(profile.id);
+        currentActiveId = profile.id;
+        activeWebUrl = profile.url;
+        activeUrlInput.value = profile.url;
+      }
     }
-    
-    adjustPolling(state.active);
-    
-    if (state.active && state.lastUpdated && (Date.now() - state.lastUpdated > 45000)) {
-      browser.storage.local.remove("cleaningState");
-      startBtn.classList.remove("hidden");
-      startBtn.disabled = false;
-      startBtn.textContent = "Mark all emails as read";
-      profileSelect.disabled = false;
-      editProfileBtn.disabled = false;
-      progressContainer.classList.add("hidden");
-      unregisteredText.textContent = "Previous cleaning operation timed out. Please try again.";
-      createProfileLink.classList.add("hidden");
-      unregisteredNotice.classList.remove("hidden");
-      return;
-    }
+    updateUIFromState(state);
+    if (wasActive && !state?.active && activeWebUrl) fetchStatus(true);
+  }
 
-    if (state.active) {
+  // Prefer the actual running profile when reopening the popup.
+  // If its profile was removed in another window, Stop still remains available.
+  if (currentState?.active) {
+    const runningProfile = localProfiles.find(p => p.id === currentState.profileId);
+    if (runningProfile) {
+      populateDropdown(runningProfile.id);
+      currentActiveId = runningProfile.id;
+      activeWebUrl = runningProfile.url;
+      activeUrlInput.value = runningProfile.url;
+    }
+    showMainView();
+  }
+  updateUIFromState(currentState);
+  // Close the initialization race between the first read and the listener.
+  browser.runtime.sendMessage({ type: "GET_CLEANING_STATE" })
+    .then(response => {
+      if (response?.success) applyState(response.state);
+      if (!currentState?.active && activeWebUrl) fetchStatus(true);
+    })
+    .catch(() => {});
+
+  function setProfileControlsLocked(locked) {
+    profileSelect.disabled = locked;
+    editProfileBtn.disabled = locked;
+    deleteProfileBtn.disabled = locked;
+    addProfileBtn.disabled = locked;
+    saveUrlBtn.disabled = locked;
+    createProfileLink.classList.toggle("hidden", locked);
+  }
+
+  function updateUIFromState(state) {
+    const busy = Boolean(state?.active || pendingStart);
+    adjustPolling(false);
+    setProfileControlsLocked(busy);
+    stopBtn.classList.toggle("hidden", !state?.active);
+    stopBtn.disabled = !state?.active || state.phase === "stopping" || pendingStop;
+    stopBtn.textContent = state?.phase === "stopping" ? "Stopping…" : "Stop cleaning";
+
+    if (busy) {
+      showMainView();
+      exitEditMode();
       startBtn.classList.remove("hidden");
       startBtn.disabled = true;
-      startBtn.textContent = "";
-      const processingSpan = document.createElement("span");
-      processingSpan.className = "processing-text";
-      processingSpan.textContent = "Processing...";
-      startBtn.appendChild(processingSpan);
-
-      profileSelect.disabled = true;
-      editProfileBtn.disabled = true;
+      startBtn.textContent = state?.phase === "stopping" ? "Stopping…" : "Processing…";
       successNotification.classList.add("hidden");
+      unregisteredNotice.classList.add("hidden");
       progressContainer.classList.remove("hidden");
-      
-      const pct = typeof state.progressPct === "number" ? state.progressPct : 0;
-      const processed = typeof state.processed === "number" ? state.processed : 0;
-      const initial = typeof state.initialCount === "number" ? state.initialCount : 0;
-      const remaining = typeof state.remaining === "number" ? state.remaining : 0;
-
+      const pct = state?.active ? state.progressPct || 0 : 0;
+      const processed = state?.active ? state.processed || 0 : 0;
       progressFill.style.width = pct + "%";
-      progressText.textContent = `${pct}% complete (${processed.toLocaleString()} of ${initial.toLocaleString()} marked as read)...`;
-      unreadCountEl.textContent = remaining.toLocaleString();
-
-    } else if (state.finished) {
-      startBtn.classList.add("hidden");
-      startBtn.textContent = "Mark all emails as read";
-      profileSelect.disabled = false;
-      editProfileBtn.disabled = false;
-      progressContainer.classList.add("hidden");
-      unreadCountEl.textContent = "0";
-
-      if (state.notified && !localNotified) {
-         successNotification.classList.add("hidden");
-      } else {
-         successNotification.classList.remove("hidden");
-         if (!state.notified) {
-            localNotified = true; 
-            browser.storage.local.set({ cleaningState: { ...state, notified: true } });
-         }
+      progressText.textContent = state?.phase === "stopping"
+        ? "Stop requested. Waiting for the current Google batch to finish…"
+        : state?.phase === "starting" || !state?.active
+          ? "Connecting to Google Cloud…"
+          : `${processed.toLocaleString()} threads marked as read (${pct}% estimated)…`;
+      if (state?.active && state.phase !== "starting") {
+        unreadCountEl.textContent = formatUnread(state.remaining || 0);
       }
+      return;
+    }
 
+    startBtn.disabled = false;
+    startBtn.textContent = "Mark all emails as read";
+    startBtn.classList.toggle("hidden", !activeWebUrl || currentUnreadCount === 0);
+    successNotification.classList.add("hidden");
+    progressContainer.classList.add("hidden");
+    if (!state || state.profileId !== currentActiveId) return;
+
+    if (state.finished) {
+      startBtn.classList.add("hidden");
+      unreadCountEl.textContent = "0";
+      successNotification.classList.remove("hidden");
+    } else if (state.stopped) {
+      currentUnreadCount = state.remaining || 0;
+      startBtn.classList.toggle("hidden", !activeWebUrl || currentUnreadCount === 0);
+      progressContainer.classList.remove("hidden");
+      progressFill.style.width = (state.progressPct || 0) + "%";
+      progressText.textContent = `Stopped. ${(state.processed || 0).toLocaleString()} threads marked as read. Already-read threads stay read.`;
+      unreadCountEl.textContent = formatUnread(state.remaining || 0);
     } else if (state.error) {
-      startBtn.classList.remove("hidden");
-      startBtn.disabled = false;
-      startBtn.textContent = "Mark all emails as read";
-      profileSelect.disabled = false;
-      editProfileBtn.disabled = false;
-      progressContainer.classList.add("hidden");
-      successNotification.classList.add("hidden");
-      unregisteredText.textContent = state.errorMessage || "Unable to process emails. Please check your Web App URL.";
+      unregisteredText.textContent = state.errorMessage || "Unable to process emails.";
       createProfileLink.classList.add("hidden");
       unregisteredNotice.classList.remove("hidden");
+      progressContainer.classList.remove("hidden");
+      progressFill.style.width = (state.progressPct || 0) + "%";
+      progressText.textContent = `${(state.processed || 0).toLocaleString()} threads confirmed marked as read. The last batch may still finish.`;
     }
   }
 
   startBtn.addEventListener("click", async () => {
-    if (!activeWebUrl || startBtn.disabled) return;
-    if (isEditMode) exitEditMode();
-
-    startBtn.disabled = true;
-    startBtn.textContent = "";
-    const processingSpan = document.createElement("span");
-    processingSpan.className = "processing-text";
-    processingSpan.textContent = "Processing...";
-    startBtn.appendChild(processingSpan);
-
-    profileSelect.disabled = true;
-    editProfileBtn.disabled = true;
-    successNotification.classList.add("hidden");
-    progressContainer.classList.remove("hidden");
-    progressFill.style.width = "0%";
-    progressText.textContent = "Connecting to Google Cloud...";
-
+    if (!activeWebUrl || startBtn.disabled || currentState?.active || pendingStart) return;
+    pendingStart = true;
+    statusSequence++;
+    exitEditMode();
+    updateUIFromState(currentState);
     try {
       const response = await browser.runtime.sendMessage({
         type: "START_CLEANING",
         webAppUrl: activeWebUrl,
         initialCount: currentUnreadCount,
-        profileId: profileSelect.value,
-        isGmailActive: isGmailActive,
+        profileId: currentActiveId,
+        isGmailActive,
         tabId: activeTab ? activeTab.id : null
       });
-
-      if (response && !response.success) {
-        startBtn.classList.remove("hidden");
-        startBtn.disabled = false;
-        startBtn.textContent = "Mark all emails as read";
-        profileSelect.disabled = false;
-        editProfileBtn.disabled = false;
-        progressContainer.classList.add("hidden");
-        unregisteredText.textContent = response.error || "Unable to start cleaning process.";
-        createProfileLink.classList.add("hidden");
-        unregisteredNotice.classList.remove("hidden");
-      }
-    } catch (e) {
-      startBtn.classList.remove("hidden");
-      startBtn.disabled = false;
-      startBtn.textContent = "Mark all emails as read";
-      profileSelect.disabled = false;
-      editProfileBtn.disabled = false;
-      progressContainer.classList.add("hidden");
-      unregisteredText.textContent = "Error communicating with extension background worker.";
+      if (!response?.success) throw new Error(response?.error || "Unable to start cleaning.");
+      pendingStart = false;
+      const latest = await browser.runtime.sendMessage({ type: "GET_CLEANING_STATE" });
+      if (latest?.success) applyState(latest.state);
+    } catch (error) {
+      pendingStart = false;
+      updateUIFromState(currentState);
+      unregisteredText.textContent = error.message || "Error communicating with the background page.";
       createProfileLink.classList.add("hidden");
       unregisteredNotice.classList.remove("hidden");
+    } finally {
+      pendingStart = false;
+    }
+  });
+
+  stopBtn.addEventListener("click", async () => {
+    if (!currentState?.active || stopBtn.disabled || pendingStop) return;
+    pendingStop = true;
+    updateUIFromState(currentState);
+    try {
+      const response = await browser.runtime.sendMessage({
+        type: "STOP_CLEANING", runId: currentState.runId
+      });
+      const latest = await browser.runtime.sendMessage({ type: "GET_CLEANING_STATE" });
+      pendingStop = false;
+      if (latest?.success) applyState(latest.state);
+      if (!response?.success && latest?.state?.active) throw new Error(response.error);
+    } catch (error) {
+      pendingStop = false;
+      updateUIFromState(currentState);
+      progressText.textContent = "Could not confirm the stop request. Try Stop again or reopen the popup.";
+    } finally {
+      pendingStop = false;
     }
   });
 });
