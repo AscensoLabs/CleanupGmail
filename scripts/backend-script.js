@@ -9,23 +9,25 @@ function doGet(e) {
 
   var action = e.parameter.action;
   if (action === "status") {
-    return response({ status: "success", unreadCount: getUnreadBatchCount(), supportsFullCount: true });
+    return response({ status: "success", unreadCount: getUnreadBatchCount(), supportsFullCount: true, supportsRunProgress: true, chunkLimit: 100 });
   }
 
   if (action === "count") {
     return response(countUnreadThreads());
   }
 
-  if (action === "clean") {
-    var threads = GmailApp.search('is:unread', 0, 500);
-    var processed = 0;
-    for (var i = 0; i < threads.length; i += 100) {
-      var chunk = threads.slice(i, i + 100);
-      GmailApp.markThreadsRead(chunk);
-      processed += chunk.length;
+  try {
+    if (action === "startRun") return response(startTrackedRun(e.parameter.runId));
+    if (action === "progress") return response(trackedProgress(e.parameter.runId));
+    if (action === "cancel") return response(cancelTrackedRun(e.parameter.runId));
+    if (action === "clean") {
+      // Old extensions do not supply a run ID and retain the 500-thread protocol.
+      return response(e.parameter.runId
+        ? cleanTrackedChunk(e.parameter.runId)
+        : cleanLegacyBatch());
     }
-    var remainingThreads = GmailApp.search('is:unread', 0, 500);
-    return response({ status: "success", processed: processed, remaining: remainingThreads.length, hasMore: remainingThreads.length > 0 });
+  } catch (error) {
+    return response({ status: "error", message: String(error.message || error) });
   }
 
   return response({ status: "error", message: "Invalid action" });
@@ -58,4 +60,191 @@ function countUnreadThreads() {
 
 function response(data) {
   return ContentService.createTextOutput(JSON.stringify(data)).setMimeType(ContentService.MimeType.JSON);
+}
+
+// Store only the latest run's counters and cancellation flag in the user's
+// own Apps Script project. No email contents or identities are recorded.
+var RUN_KEY = "CleanupGmail.latestRun.v2";
+var CHUNK_LIMIT = 100;
+var IDLE_LEASE_MS = 60000;
+var BUSY_LEASE_MS = 7 * 60 * 1000;
+
+function withRunLock(fn) {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(3000)) throw new Error("Another cleanup operation is updating progress. Please retry.");
+  try { return fn(); } finally { lock.releaseLock(); }
+}
+
+function readRun() {
+  var value = PropertiesService.getScriptProperties().getProperty(RUN_KEY);
+  return value ? JSON.parse(value) : null;
+}
+
+function writeRun(run) {
+  run.updatedAt = Date.now();
+  PropertiesService.getScriptProperties().setProperty(RUN_KEY, JSON.stringify(run));
+  return run;
+}
+
+function validRunId(id) {
+  if (typeof id !== "string" || !/^[a-zA-Z0-9-]{1,64}$/.test(id)) throw new Error("Invalid cleanup run ID.");
+  return id;
+}
+
+function isRunActive(run) {
+  if (!run) return false;
+  if (run.busy) return Date.now() - run.updatedAt < BUSY_LEASE_MS;
+  return run.phase === "running" && Date.now() - run.updatedAt < IDLE_LEASE_MS;
+}
+
+function newRun(id) {
+  return { runId: id, phase: "running", busy: false, stopRequested: false,
+    totalProcessed: 0, remaining: null, hasMore: true, lastChunkUnconfirmed: false, updatedAt: Date.now() };
+}
+
+function result(run, processed) {
+  return { status: "success", runId: run.runId, phase: run.phase,
+    busy: run.busy, cancelled: run.stopRequested, totalProcessed: run.totalProcessed,
+    lastChunkUnconfirmed: run.lastChunkUnconfirmed,
+    processed: processed || 0, remaining: run.remaining, hasMore: run.hasMore,
+    chunkLimit: CHUNK_LIMIT };
+}
+
+function startTrackedRun(id) {
+  validRunId(id);
+  return withRunLock(function() {
+    var run = readRun();
+    if (run && run.runId === id) {
+      if (run.stopRequested || run.phase !== "running") throw new Error("This cleanup run already ended.");
+      return result(run);
+    }
+    if (isRunActive(run)) throw new Error("Another cleanup is active or finishing. Wait for it to stop.");
+    return result(writeRun(newRun(id)));
+  });
+}
+
+function trackedProgress(id) {
+  validRunId(id);
+  var run = readRun();
+  if (!run || run.runId !== id) throw new Error("Cleanup run no longer exists.");
+  return result(run);
+}
+
+function cancelTrackedRun(id) {
+  validRunId(id);
+  return withRunLock(function() {
+    var run = readRun();
+    if (!run || run.runId !== id) {
+      if (isRunActive(run)) throw new Error("This is not the active cleanup run.");
+      // A cancellation can arrive before startRun. Keep a tombstone so the
+      // late start cannot start this cancelled run.
+      run = newRun(id);
+    }
+    if (run.phase === "finished") return result(run);
+    run.stopRequested = true;
+    run.phase = run.busy ? "stopping" : "stopped";
+    return result(writeRun(run));
+  });
+}
+
+function claimTrackedChunk(id) {
+  return withRunLock(function() {
+    var run = readRun();
+    if (!run || run.runId !== id) throw new Error("Cleanup run no longer exists.");
+    if (run.stopRequested || run.phase === "stopped" || run.phase === "finished") return { run: run, claimed: false };
+    if (run.phase !== "running" || run.busy) throw new Error("Cleanup run is not ready for another chunk.");
+    if (!isRunActive(run)) throw new Error("Cleanup run expired. Start a new run.");
+    run.busy = true;
+    return { run: writeRun(run), claimed: true };
+  });
+}
+
+function cleanTrackedChunk(id) {
+  validRunId(id);
+  var claim = claimTrackedChunk(id);
+  if (!claim.claimed) {
+    // A cancelled run may not have queried Gmail yet. Use a conservative
+    // nonzero capped count so clients never mistake cancellation for completion.
+    if (claim.run.remaining === null) claim.run.remaining = 500;
+    return result(claim.run);
+  }
+
+  var processed = 0;
+  try {
+    var threads = GmailApp.search('is:unread', 0, CHUNK_LIMIT);
+    // Recheck the server-side flag immediately before every Gmail mutation.
+    // If cancellation arrives just after this check, at most this 100-thread
+    // chunk can finish; the next request will be rejected.
+    var mayMark = withRunLock(function() {
+      var latest = readRun();
+      if (!latest || latest.runId !== id) throw new Error("Cleanup run changed.");
+      if (latest.stopRequested || threads.length === 0) return false;
+      latest.lastChunkUnconfirmed = true;
+      writeRun(latest);
+      return true;
+    });
+    if (mayMark) {
+      GmailApp.markThreadsRead(threads);
+      processed = threads.length;
+      withRunLock(function() {
+        var run = readRun();
+        if (!run || run.runId !== id) throw new Error("Cleanup run changed.");
+        run.totalProcessed += processed;
+        run.lastChunkUnconfirmed = false;
+        writeRun(run);
+      });
+    }
+    var remaining = getUnreadBatchCount();
+    return withRunLock(function() {
+      var run = readRun();
+      if (!run || run.runId !== id) throw new Error("Cleanup run changed.");
+      run.busy = false;
+      run.remaining = remaining;
+      run.hasMore = remaining > 0;
+      run.phase = !run.hasMore ? "finished" : run.stopRequested ? "stopped" : "running";
+      return result(writeRun(run), processed);
+    });
+  } catch (error) {
+    withRunLock(function() {
+      var run = readRun();
+      if (run && run.runId === id) {
+        run.busy = false;
+        run.phase = "error";
+        writeRun(run);
+      }
+    });
+    throw error;
+  }
+}
+
+function cleanLegacyBatch() {
+  // Reserve the same slot for an old extension's one 500-thread request so
+  // it cannot overlap a modern tracked run. Old clients need no redeployment.
+  var id = "legacy-" + Utilities.getUuid();
+  withRunLock(function() {
+    if (isRunActive(readRun())) throw new Error("Another cleanup is active or finishing.");
+    var run = newRun(id);
+    run.busy = true;
+    writeRun(run);
+  });
+  try {
+    var threads = GmailApp.search('is:unread', 0, 500);
+    var processed = 0;
+    for (var i = 0; i < threads.length; i += 100) {
+      var chunk = threads.slice(i, i + 100);
+      GmailApp.markThreadsRead(chunk);
+      processed += chunk.length;
+    }
+    var remaining = getUnreadBatchCount();
+    return { status: "success", processed: processed, remaining: remaining, hasMore: remaining > 0 };
+  } finally {
+    withRunLock(function() {
+      var run = readRun();
+      if (run && run.runId === id) {
+        run.busy = false;
+        run.phase = "finished";
+        writeRun(run);
+      }
+    });
+  }
 }
