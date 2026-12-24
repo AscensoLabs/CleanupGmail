@@ -70,11 +70,13 @@ async function handleStartCleaning(message) {
   const run = {
     webAppUrl, isGmailActive, tabId, stopRequested: false, wakeDelay: null,
     inFlight: null, batchUnconfirmed: false, startedAt: null,
+    serverStartDispatched: false, serverTracked: false, cancelPromise: null,
     writes: Promise.resolve(),
     state: {
       runId: crypto.randomUUID(), profileId, phase: "starting",
       active: true, stopped: false, finished: false, error: false,
-      initialCount: initial, remaining: initial, processed: 0, progressPct: 0
+      initialCount: initial, remaining: initial, processed: 0, progressPct: 0,
+      chunkLimit: 500, serverCancelConfirmed: false
     }
   };
   // Reserve the run before the first await, including the connection test.
@@ -96,14 +98,16 @@ async function handleStopCleaning(message) {
   }
   if (!run.stopRequested) {
     run.stopRequested = true;
-    run.state.stopDeadline = Date.now() + (run.inFlight?.action === "clean" ? STOP_GRACE_MS : 0);
+    run.state.stopDeadline = Date.now() + (run.inFlight?.action === "clean" || run.serverStartDispatched ? STOP_GRACE_MS : 0);
   }
   const write = publish(run, { phase: "stopping" });
+  if (run.serverStartDispatched) cancelServerRun(run);
   if (run.wakeDelay) run.wakeDelay();
   if (run.inFlight) {
     const flight = run.inFlight;
     if (flight.action !== "clean") {
-      // This request is read-only. No need to wait for Google at all.
+      // Status/count are read-only; a pending startRun does not mark mail.
+      // Its matching cancel request prevents the server run from continuing.
       flight.stopWaiting();
     } else if (flight.stopTimer === null) {
       // Give a submitted batch a short chance to report its exact count.
@@ -117,7 +121,7 @@ async function handleStopCleaning(message) {
 
 function delayBetweenBatches(run) {
   return new Promise(resolve => {
-    const timer = setTimeout(finish, 1500);
+    const timer = setTimeout(finish, run.serverTracked ? 500 : 1500);
     function finish() {
       clearTimeout(timer);
       run.wakeDelay = null;
@@ -132,6 +136,9 @@ async function request(run, action, timeoutMs = null) {
   const url = new URL(run.webAppUrl);
   url.searchParams.set("action", action);
   url.searchParams.set("t", Date.now().toString());
+  if (action === "startRun" || (action === "clean" && run.serverTracked)) {
+    url.searchParams.set("runId", run.state.runId);
+  }
   const controller = new AbortController();
   const flight = { action, stopTimer: null, stopWaiting: null };
   let abandoned = false;
@@ -169,6 +176,56 @@ async function request(run, action, timeoutMs = null) {
   }
 }
 
+// A separate control request is required: it must not replace or abort the
+// in-flight clean request. The server checks the run-specific flag before
+// every 100-thread mutation. A timeout never implies remote acknowledgement.
+function cancelServerRun(run) {
+  if (!run.serverStartDispatched) return Promise.resolve(null);
+  if (run.cancelPromise) return run.cancelPromise;
+  const controller = new AbortController();
+  const url = new URL(run.webAppUrl);
+  url.searchParams.set("action", "cancel");
+  url.searchParams.set("runId", run.state.runId);
+  url.searchParams.set("t", Date.now().toString());
+  let timer;
+  const timeout = new Promise(resolve => {
+    const ms = Math.min(STOP_GRACE_MS, Math.max(0, (run.state.stopDeadline || Date.now() + STOP_GRACE_MS) - Date.now()));
+    timer = setTimeout(() => { controller.abort(); resolve(null); }, ms);
+  });
+  const response = (async () => {
+    const res = await fetch(url.toString(), { cache: "no-store", signal: controller.signal });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data.status === "success" && data.runId === run.state.runId ? data : null;
+  })().catch(() => null);
+  run.cancelPromise = Promise.race([response, timeout]).finally(() => clearTimeout(timer));
+  return run.cancelPromise;
+}
+
+async function reconcileServerStop(run) {
+  const reply = await cancelServerRun(run);
+  if (!reply) return false;
+  const patch = { serverCancelConfirmed: reply.cancelled === true || reply.phase === "finished" };
+  if (Number.isSafeInteger(reply.totalProcessed) && reply.totalProcessed >= run.state.processed) {
+    const delta = reply.totalProcessed - run.state.processed;
+    patch.processed = reply.totalProcessed;
+    if (run.state.totalEstimateAvailable) {
+      patch.remaining = Math.max(0, run.state.remaining - delta);
+    }
+  }
+  // A busy server may still finish the already-started chunk. A server
+  // error with an uncertain mutation must not be reported as confirmed.
+  if (reply.busy === false && reply.lastChunkUnconfirmed === false &&
+      (reply.phase === "stopped" || reply.phase === "finished")) {
+    run.batchUnconfirmed = false;
+  }
+  if (reply.busy === false && reply.lastChunkUnconfirmed === true) run.batchUnconfirmed = true;
+  const finished = reply.phase === "finished" && reply.remaining === 0;
+  if (finished) Object.assign(patch, { remaining: 0, progressPct: 100 });
+  if (run.state.active) await publish(run, patch);
+  return finished;
+}
+
 function refreshGmail(run, type = "REFRESH_GMAIL") {
   if (run.isGmailActive && run.tabId != null) {
     browser.tabs.sendMessage(run.tabId, { type }).catch(() => {});
@@ -203,9 +260,20 @@ async function runCleaningLoop(run) {
         }
       }
       completed = total === 0;
+      if (!run.stopRequested && total > 0 && status.supportsRunProgress === true) {
+        // Register an opaque run ID before any mutation. Never fall back to
+        // untracked cleanup when a newer server rejects an overlapping run.
+        run.serverStartDispatched = true;
+        const started = await request(run, "startRun", 10000);
+        if (started.runId !== run.state.runId || started.phase !== "running") {
+          throw new Error("Google did not register this cleanup run.");
+        }
+        run.serverTracked = true;
+      }
       await publish(run, {
         phase: "running", initialCount: total, remaining: total,
-        totalEstimateAvailable, remainingEstimated: totalEstimateAvailable && total >= 500
+        totalEstimateAvailable, remainingEstimated: totalEstimateAvailable && total >= 500,
+        chunkLimit: run.serverTracked ? 100 : 500
       });
     }
     if (!run.stopRequested && run.state.remaining > 0 && run.isGmailActive && run.tabId != null) {
@@ -220,8 +288,12 @@ async function runCleaningLoop(run) {
           typeof data.hasMore !== "boolean") {
         throw new Error("Invalid batch response from Google Web App.");
       }
-      run.batchUnconfirmed = false;
-      const processed = run.state.processed + data.processed;
+      if (run.serverTracked && (data.runId !== run.state.runId || !Number.isSafeInteger(data.totalProcessed) ||
+          data.totalProcessed < run.state.processed || data.processed > 100)) {
+        throw new Error("Invalid tracked cleanup progress.");
+      }
+      run.batchUnconfirmed = data.lastChunkUnconfirmed === true;
+      const processed = run.serverTracked ? data.totalProcessed : run.state.processed + data.processed;
       let remaining = data.hasMore ? data.remaining : 0;
       let totalEstimateAvailable = !data.hasMore || data.remaining < 500;
       let remainingEstimated = false;
@@ -243,13 +315,18 @@ async function runCleaningLoop(run) {
       const elapsedMs = Math.max(1, Date.now() - run.startedAt);
       const etaThreads = totalEstimateAvailable ? remaining : Math.min(remaining, 500);
       const etaSeconds = etaThreads > 0 && processed > 0
-        ? Math.max(1, Math.ceil((elapsedMs / processed * etaThreads + 1500) / 1000))
+        ? Math.max(1, Math.ceil((elapsedMs / processed * etaThreads + (run.serverTracked ? 500 : 1500)) / 1000))
         : null;
       // Count the final batch too, including one that completes after Stop.
       await publish(run, { processed, remaining, initialCount, progressPct, etaSeconds,
         totalEstimateAvailable, remainingEstimated, etaIsNext500Only: !totalEstimateAvailable });
 
       if (!data.hasMore) { completed = true; break; }
+      if (data.cancelled === true) {
+        run.stopRequested = true;
+        if (!run.state.stopDeadline) run.state.stopDeadline = Date.now() + STOP_GRACE_MS;
+        break;
+      }
       if (!data.processed || !remaining) {
         throw new Error("Google reported more unread threads but made no progress.");
       }
@@ -257,15 +334,19 @@ async function runCleaningLoop(run) {
       await delayBetweenBatches(run);
     }
 
+    if (run.stopRequested && run.serverStartDispatched) {
+      completed = await reconcileServerStop(run) || completed;
+    }
     const finished = completed;
     await publish(run, {
       active: false, phase: finished ? "finished" : "stopped",
-      finished, stopped: !finished, lastBatchUnconfirmed: false,
+      finished, stopped: !finished, lastBatchUnconfirmed: run.batchUnconfirmed,
       ...(finished ? { remaining: 0, progressPct: 100 } : {})
     });
     // A cancelled run does not hard-reload Gmail or pretend it completed.
     refreshGmail(run, finished ? "RELOAD_PAGE" : "REFRESH_GMAIL");
   } catch (err) {
+    if (run.serverStartDispatched) await reconcileServerStop(run);
     if (run.stopRequested) {
       await publish(run, {
         active: false, phase: "stopped", finished: false, stopped: true, error: false,
